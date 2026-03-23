@@ -8,6 +8,7 @@ env/
 venv/
 ENV/
 .venv
+.mypy_cache
 
 # Модели (если большие)
 models/*.pth
