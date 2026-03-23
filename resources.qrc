@@ -1,0 +1,5 @@
+<RCC>
+    <qresource prefix="/plugins/geo_ai_segmentation" >
+        <file>icon.png</file>
+    </qresource>
+</RCC>
