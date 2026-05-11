@@ -6,7 +6,7 @@
 name=geo_ai_segmentation
 qgisMinimumVersion=3.0
 description=Neural network segmentation plugin
-version=0.1
+version=1.10
 author=konoplevaai
 email=konoplevaai.sgu@gmail.com
 

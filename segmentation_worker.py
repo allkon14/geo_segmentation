@@ -6,7 +6,7 @@ DeepLabV3+. Выполняется в отдельном потоке QThread д
 
 Пайплайн обработки:
     1. Чтение пикселей растрового слоя через QgsRasterDataProvider.
-    2. Нормализация изображения.
+    2. Нормализация изображения по статистикам ImageNet.
     3. Семантическая сегментация методом скользящего окна с усреднением
        вероятностей в зонах перекрытия.
     4. Постобработка результата: заполнение фоновых пикселей и
@@ -120,21 +120,32 @@ class SegmentationWorker(QObject):
                 первый найденный .pth файл в директории models/.
             target_crs: целевая система координат для выходных слоёв
                 (объект QgsCoordinateReferenceSystem). При None
-                используется CRS по умолчанию (EPSG:DEFAULT_CRS_EPSG).
+                наследуется CRS исходного растрового слоя, что
+                обеспечивает идентичность координатных систем входа и
+                выхода без выполнения перепроецирования.
         """
         super().__init__()
         self.region      = region
         self.district    = district
         self.model_path  = model_path
 
-        # Определение целевой CRS: либо переданная пользователем,
-        # либо предустановленная по умолчанию
+        # Определение целевой CRS. Приоритет имеет CRS, явно указанная
+        # пользователем; при её отсутствии используется CRS исходного
+        # растрового слоя, что гарантирует геометрическое соответствие
+        # результата сегментации входному изображению.
         if target_crs is not None and target_crs.isValid():
-            self._target_epsg = target_crs.postgisSrid()
-            self._target_authid = target_crs.authid()
+            source_crs = target_crs
         else:
-            self._target_epsg = DEFAULT_CRS_EPSG
-            self._target_authid = f"EPSG:{DEFAULT_CRS_EPSG}"
+            source_crs = raster_layer.crs()
+
+        self._target_epsg = source_crs.postgisSrid()
+        self._target_authid = source_crs.authid()
+        # WKT в формате WKT1_GDAL — совместим с GDAL/rasterio/geopandas
+        # без необходимости обращения к базе данных PROJ
+        from qgis.core import QgsCoordinateReferenceSystem
+        self._target_wkt = source_crs.toWkt(
+            QgsCoordinateReferenceSystem.WKT1_GDAL
+        )
 
         # Чтение метаданных и пиксельных данных растрового слоя
         # выполняется в главном потоке для гарантии корректности
@@ -277,40 +288,36 @@ class SegmentationWorker(QObject):
                 f"{dict(zip(unique.tolist(), counts.tolist()))}")
             self.progress.emit(80)
 
-            # Формирование аффинного преобразования для геопривязки
+            # Формирование аффинного преобразования для геопривязки.
+            # Координаты и размер пикселя берутся из метаданных исходного
+            # растрового слоя, что обеспечивает точное геометрическое
+            # соответствие результата сегментации входному изображению.
             geo = self._geo_info
             transform = from_origin(
                 geo["x_min"], geo["y_max"],
                 geo["pixel_w"], geo["pixel_h"],
             )
 
-            # Получение CRS через QGIS API. Объект QgsCoordinateReferenceSystem
-            # инициализирован в памяти процесса QGIS на момент запуска
-            # приложения и не обращается к proj.db при формировании WKT.
-            # Полученный WKT передаётся в rasterio через CRS.from_wkt(),
-            # минуя проблемный вызов CRS.from_epsg().
-            from qgis.core import QgsCoordinateReferenceSystem
-            qgs_crs = QgsCoordinateReferenceSystem(f"EPSG:{self._target_epsg}")
-            crs_wkt = qgs_crs.toWkt()
-            crs = CRS.from_wkt(crs_wkt)
-            log(f"CRS установлена через QGIS API: EPSG:{self._target_epsg}")
-
-            # Запись классификационной карты в формате GeoTIFF
+            # Запись классификационной карты в формате GeoTIFF.
+            # CRS записывается через сопутствующие файлы .prj и .aux.xml,
+            # содержащие WKT-описание проекции исходного снимка.
+            # Эти файлы автоматически считываются rasterio и QGIS при
+            # открытии .tif и не требуют обращения GDAL к базе данных PROJ.
             tmp_raster = tempfile.NamedTemporaryFile(
                 suffix=".tif", delete=False, prefix="geoai_seg_"
             ).name
 
             log(f"Запись GeoTIFF: {tmp_raster}")
-            log(f"  CRS: EPSG:{self._target_epsg}")
+            log(f"  CRS наследуется от исходного слоя: {self._target_authid}")
             log(f"  Transform: {transform}")
             log(f"  Размер: {geo['width_px']} x {geo['height_px']}")
 
+            # Запись пикселей и аффинного преобразования
             write_meta = {
                 "driver":    "GTiff",
                 "dtype":     "uint8",
                 "count":     1,
                 "nodata":    self.NODATA,
-                "crs":       crs,
                 "transform": transform,
                 "width":     geo["width_px"],
                 "height":    geo["height_px"],
@@ -320,18 +327,40 @@ class SegmentationWorker(QObject):
             with rasterio.open(tmp_raster, "w", **write_meta) as dst:
                 dst.write(final_map, 1)
 
+            # Сохранение CRS в сопутствующие файлы
+            crs_wkt = self._target_wkt
+
+            # .prj файл — стандарт ESRI, используется rasterio и QGIS
+            prj_path = tmp_raster[:-4] + ".prj"
+            with open(prj_path, "w", encoding="utf-8") as f:
+                f.write(crs_wkt)
+            log(f"  CRS записана в: {prj_path}")
+
+            # .aux.xml — формат GDAL для дополнительных метаданных,
+            # обеспечивает корректное чтение CRS через rasterio
+            aux_path = tmp_raster + ".aux.xml"
+            aux_xml = (
+                '<PAMDataset>\n'
+                f'  <SRS>{crs_wkt}</SRS>\n'
+                '</PAMDataset>\n'
+            )
+            with open(aux_path, "w", encoding="utf-8") as f:
+                f.write(aux_xml)
+            log(f"  Метаданные записаны в: {aux_path}")
+
             # Контроль корректности записанной геопривязки
             with rasterio.open(tmp_raster) as verify:
                 log(f"Верификация GeoTIFF:")
                 log(f"  CRS: {verify.crs}")
                 log(f"  Bounds: {verify.bounds}")
 
-            # Векторизация результата сегментации
+            # Векторизация результата сегментации с использованием
+            # той же CRS, что и у исходного растра
             self.progress.emit(85)
             tmp_vector = tempfile.NamedTemporaryFile(
                 suffix=".gpkg", delete=False, prefix="geoai_seg_"
             ).name
-            self._raster_to_polygons(tmp_raster, tmp_vector)
+            self._raster_to_polygons(tmp_raster, tmp_vector, crs_wkt)
 
             self.progress.emit(100)
             log("Сегментация завершена успешно")
@@ -518,7 +547,8 @@ class SegmentationWorker(QObject):
         return final_map
 
     def _raster_to_polygons(self, raster_path: str,
-                             vector_path: str) -> None:
+                             vector_path: str,
+                             crs_wkt: str = None) -> None:
         """
         Векторизация классификационной карты в полигональные объекты.
 
@@ -530,6 +560,12 @@ class SegmentationWorker(QObject):
                мелких артефактов сегментации.
             4. Назначение атрибутов: наименование класса, регион, район.
             5. Сохранение в формате GeoPackage с целевой CRS.
+
+        Args:
+            raster_path: путь к временному GeoTIFF с картой классов.
+            vector_path: путь для сохранения векторного результата.
+            crs_wkt: WKT-описание целевой CRS. При None извлекается
+                из QGIS API.
         """
         import rasterio
         import geopandas as gpd
@@ -543,12 +579,13 @@ class SegmentationWorker(QObject):
             mask      = image != src.nodata
             transform = src.transform
 
-        # Получение WKT целевой CRS через QGIS API — не зависит от
-        # версии proj.db, поскольку QGIS уже инициализирован в памяти
-        from qgis.core import QgsCoordinateReferenceSystem
-        qgs_crs = QgsCoordinateReferenceSystem(f"EPSG:{self._target_epsg}")
-        gpd_crs = qgs_crs.toWkt()
-        log(f"  CRS векторного слоя: EPSG:{self._target_epsg}")
+        # Использование WKT целевой CRS, унаследованной от исходного
+        # растрового слоя при инициализации воркера
+        if crs_wkt is None:
+            crs_wkt = self._target_wkt
+
+        gpd_crs = crs_wkt
+        log(f"  CRS векторного слоя: {self._target_authid}")
         log(f"  Валидных пикселей: {int(mask.sum()):,}")
 
         # Извлечение контуров областей одного класса

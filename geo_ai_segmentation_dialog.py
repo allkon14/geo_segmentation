@@ -82,15 +82,15 @@ class GeoAISegmentationDialog(QDialog, FORM_CLASS):
         """
         Настройка элементов интерфейса: заполнение списка растровых
         слоёв, добавление виджета выбора CRS и индикатора прогресса.
+        Виджет выбора CRS автоматически отображает систему координат
+        выбранного растрового слоя; пользователь может изменить её при
+        необходимости.
         """
         self._populate_raster_layers()
         self.model_path_edit.setReadOnly(True)
 
-        # Виджет выбора системы координат с предустановленной CRS
+        # Виджет выбора системы координат
         self.crs_widget = QgsProjectionSelectionWidget(self)
-        self.crs_widget.setCrs(
-            QgsCoordinateReferenceSystem(f"EPSG:{DEFAULT_CRS_EPSG}")
-        )
 
         # Размещение виджета CRS в форме после поля модели
         crs_label = QLabel("Система координат результата:", self)
@@ -104,10 +104,27 @@ class GeoAISegmentationDialog(QDialog, FORM_CLASS):
         layout = self.layout()
         layout.insertWidget(layout.count() - 1, crs_container)
 
+        # Синхронизация виджета CRS с выбранным растровым слоем
+        self.raster_combo.currentIndexChanged.connect(self._sync_crs_with_raster)
+        self._sync_crs_with_raster()
+
         # Индикатор прогресса выполнения сегментации
         self.progress_bar = QProgressBar(self)
         self.progress_bar.setVisible(False)
         layout.addWidget(self.progress_bar)
+
+    def _sync_crs_with_raster(self):
+        """
+        Установка CRS виджета выбора в соответствии с системой координат
+        текущего выбранного растрового слоя. Обеспечивает наследование
+        проекции исходного снимка для результатов сегментации.
+        """
+        raster_id = self.raster_combo.currentData()
+        if not raster_id:
+            return
+        layer = QgsProject.instance().mapLayer(raster_id)
+        if layer is not None and layer.crs().isValid():
+            self.crs_widget.setCrs(layer.crs())
 
     def _populate_raster_layers(self):
         """
@@ -199,9 +216,19 @@ class GeoAISegmentationDialog(QDialog, FORM_CLASS):
         """
         Обработчик успешного завершения сегментации.
         Загружает выходные слои в проект QGIS с применением стилей.
+
+        После загрузки каждого слоя выполняется принудительное
+        назначение целевой CRS через QGIS API. Это необходимо для
+        корректного отображения слоя независимо от того, удалось ли
+        rasterio/GDAL записать CRS в файл, поскольку конфликт версий
+        proj.db между QGIS и rasterio может приводить к потере CRS
+        при сохранении.
         """
         self.progress_bar.setVisible(False)
         self._set_ui_enabled(True)
+
+        # Получение целевой CRS из виджета выбора
+        target_crs = self.crs_widget.crs()
 
         # Получение имени исходного растра для формирования имён слоёв
         raster_id    = self.raster_combo.currentData()
@@ -215,6 +242,10 @@ class GeoAISegmentationDialog(QDialog, FORM_CLASS):
             tif_name = f"segmentation_tiff_{raster_name}"
             tif_layer = QgsRasterLayer(raster_path, tif_name)
             if tif_layer.isValid():
+                # Принудительное назначение CRS через QGIS API.
+                # Гарантирует корректную геопривязку слоя независимо
+                # от состояния CRS в файле .tif.
+                tif_layer.setCrs(target_crs)
                 self._apply_raster_style(tif_layer)
                 QgsProject.instance().addMapLayer(tif_layer)
                 loaded.append(f"Растр: {tif_name}")
@@ -229,6 +260,8 @@ class GeoAISegmentationDialog(QDialog, FORM_CLASS):
             vec_name = f"segmentation_{raster_name}"
             vlayer = QgsVectorLayer(vector_path, vec_name, "ogr")
             if vlayer.isValid():
+                # Принудительное назначение CRS векторному слою
+                vlayer.setCrs(target_crs)
                 self._apply_vector_style(vlayer)
                 QgsProject.instance().addMapLayer(vlayer)
                 if self.iface:
