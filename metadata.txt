@@ -5,15 +5,15 @@
 [general]
 name=geo_ai_segmentation
 qgisMinimumVersion=3.0
-description=Neural network segmentation plugin
+description=Сегментация спутниковых снимков с помощью DeepLabv3+ и создание полигонов землепользования в QGIS
 version=1.10
 author=konoplevaai
 email=konoplevaai.sgu@gmail.com
 
-about=Разрабатываемый программный модуль представляет собой плагин для геоинформационной системы QGIS, предназначенный для автоматизации процесса выделения объектов на спутниковых изображениях с применением методов глубокого обучения. Основной задачей плагина является интеграция обученной нейронной сети сегментации в рабочую среду ГИС с целью ускорения и упрощения процесса создания векторной разметки объектов на растровых данных. Плагин реализует полный технологический пайплайн обработки данных, включающий автоматическую сегментацию изображения, преобразование результатов сегментации в векторную форму, постобработку геометрии объектов и последующее сохранение результатов в виде стандартных геопространственных форматов.
+about=Плагин определяет тип территории и стадию зарастания по RGB-снимку. Модель DeepLabv3+ с энкодером ResNet-50 выделяет семь классов. В проект QGIS добавляются карта классов GeoTIFF и полигоны GeoPackage с типом территории, площадью, областью и районом. Для запуска требуется отдельный файл весов .pth.
 
-tracker=http://bugs
-repository=http://repo
+tracker=https://github.com/allkon14/geo_segmentation/issues
+repository=https://github.com/allkon14/geo_segmentation
 # End of mandatory metadata
 
 # Recommended items:
@@ -23,10 +23,10 @@ hasProcessingProvider=no
 # changelog=
 
 # Tags are comma separated with spaces allowed
-tags=segmentation, neural network, deep learning, raster, vector, ai
+tags=semantic segmentation, deep learning, satellite imagery, pytorch, deeplabv3+, raster, vector
 
-homepage=http://homepage
-category=Plugins
+homepage=https://github.com/allkon14/geo_segmentation#readme
+category=Raster
 icon=icon.png
 # experimental flag
 experimental=True
@@ -39,9 +39,5 @@ deprecated=False
 # Check the documentation for more information.
 # plugin_dependencies=
 
-Category of the plugin: Raster, Vector, Database or Web
-# category=
-
 # If the plugin can run on QGIS Server.
 server=False
-
